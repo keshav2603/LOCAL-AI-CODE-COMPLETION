@@ -1,8 +1,54 @@
 import * as vscode from 'vscode';
 
 const OLLAMA_URL = 'http://localhost:11434/api/generate';
-const MODEL = 'qwen2.5-coder:3b';
+const config = vscode.workspace.getConfiguration('localAI');
+const model = config.get<string>('model') || 'qwen2.5-coder:3b';
 
+function removeSuffixOverlap(
+    suffix: string,
+    completion: string
+): string {
+
+    const maxLength = Math.min(
+        suffix.length,
+        completion.length
+    );
+
+    for (let length = maxLength; length > 0; length--) {
+
+        const completionEnd =
+            completion.slice(-length);
+
+        const suffixStart =
+            suffix.slice(0, length);
+
+        if (completionEnd === suffixStart) {
+            return completion.slice(
+                0,
+                completion.length - length
+            );
+        }
+    }
+
+    return completion;
+}
+
+function removePrefixOverlap(prefix: string, completion: string): string {
+
+    const maxLength = Math.min(prefix.length, completion.length);
+
+    for (let length = maxLength; length > 0; length--) {
+
+        const prefixEnd = prefix.slice(-length);
+        const completionStart = completion.slice(0, length);
+
+        if (prefixEnd === completionStart) {
+            return completion.slice(length);
+        }
+    }
+
+    return completion;
+}
 export function activate(context: vscode.ExtensionContext) {
     let debounceTimer: NodeJS.Timeout | undefined;
     let currentController: AbortController | undefined;
@@ -108,7 +154,7 @@ OUTPUT ONLY THE CODE THAT SHOULD BE INSERTED AT <CURSOR>:
                         'Content-Type': 'application/json'
                     },
                     body: JSON.stringify({
-                        model: MODEL,
+                        model: model,
                         prompt: prompt,
                         stream: false,
                         options: {
@@ -142,7 +188,8 @@ let completion = data.response;
                 if (!completion) {
                     return { items: [] };
                 }
-
+                completion = removePrefixOverlap(prefix, completion);
+                completion= removeSuffixOverlap(suffix,completion);
                 return {
                     items: [
                         new vscode.InlineCompletionItem(

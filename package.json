@@ -11,7 +11,7 @@
   ],
   "activationEvents": [
     "onStartupFinished"
-],
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "commands": [
@@ -19,7 +19,17 @@
         "command": "local-ai-code-completion.helloWorld",
         "title": "Hello World"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "Local AI Code Completion",
+      "properties": {
+        "localAI.model": {
+          "type": "string",
+          "default": "qwen2.5-coder:3b",
+          "description": "Ollama model to use for code completion."
+        }
+      }
+    }
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
