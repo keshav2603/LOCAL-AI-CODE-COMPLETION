@@ -1,41 +1,31 @@
 import * as vscode from 'vscode';
 
 const OLLAMA_URL = 'http://localhost:11434/api/generate';
-const config = vscode.workspace.getConfiguration('localAI');
-const model = config.get<string>('model') || 'qwen2.5-coder:3b';
 
-function removeSuffixOverlap(
-    suffix: string,
+const DEFAULT_MODEL = 'qwen2.5-coder:3b';
+
+const DEBOUNCE_MS = 200;
+const CONTEXT_LINES_BEFORE = 10;
+const CONTEXT_LINES_AFTER = 5;
+const MAX_TOKENS = 20;
+
+let debounceTimer: NodeJS.Timeout | undefined;
+let currentController: AbortController | undefined;
+
+
+// ─────────────────────────────────────────────
+// Completion cleanup
+// ─────────────────────────────────────────────
+
+function removePrefixOverlap(
+    prefix: string,
     completion: string
 ): string {
 
     const maxLength = Math.min(
-        suffix.length,
+        prefix.length,
         completion.length
     );
-
-    for (let length = maxLength; length > 0; length--) {
-
-        const completionEnd =
-            completion.slice(-length);
-
-        const suffixStart =
-            suffix.slice(0, length);
-
-        if (completionEnd === suffixStart) {
-            return completion.slice(
-                0,
-                completion.length - length
-            );
-        }
-    }
-
-    return completion;
-}
-
-function removePrefixOverlap(prefix: string, completion: string): string {
-
-    const maxLength = Math.min(prefix.length, completion.length);
 
     for (let length = maxLength; length > 0; length--) {
 
@@ -49,80 +39,121 @@ function removePrefixOverlap(prefix: string, completion: string): string {
 
     return completion;
 }
-export function activate(context: vscode.ExtensionContext) {
-    let debounceTimer: NodeJS.Timeout | undefined;
-    let currentController: AbortController | undefined;
 
-    const DEBOUNCE_MS = 200;
 
-    console.log('Local AI Code Completion activated!');
+function removeSuffixOverlap(
+    suffix: string,
+    completion: string
+): string {
 
-    const provider: vscode.InlineCompletionItemProvider = {
+    const maxLength = Math.min(
+        suffix.length,
+        completion.length
+    );
 
-        async provideInlineCompletionItems(
-            document,
-            position,
-            context,
-            token 
-        ) {
-// Cancel previous request
-currentController?.abort();
+    for (let length = maxLength; length > 0; length--) {
 
-// Clear previous debounce timer
-if (debounceTimer) {
-    clearTimeout(debounceTimer);
+        const completionEnd = completion.slice(-length);
+        const suffixStart = suffix.slice(0, length);
+
+        if (completionEnd === suffixStart) {
+            return completion.slice(
+                0,
+                completion.length - length
+            );
+        }
+    }
+
+    return completion;
 }
 
-// Wait for user to stop typing
-await new Promise<void>((resolve) => {
-    debounceTimer = setTimeout(resolve, DEBOUNCE_MS);
-});
 
-// Create controller for this request
-currentController = new AbortController();
+function cleanCompletion(
+    completion: string,
+    prefix: string,
+    suffix: string
+): string {
 
-// Cancel if VS Code cancels this completion
-token.onCancellationRequested(() => {
-    currentController?.abort();
-});
+    // Remove markdown code fences
+    completion = completion
+        .replace(/^```[a-zA-Z]*\n?/, '')
+        .replace(/```$/, '');
 
-const currentLine = position.line;
+    // Remove duplicated context
+    completion = removePrefixOverlap(
+        prefix,
+        completion
+    );
 
-const startPoint = Math.max(0, currentLine - 10);
-const endPoint = Math.min(
-    document.lineCount - 1,
-    currentLine + 5
-);
+    completion = removeSuffixOverlap(
+        suffix,
+        completion
+    );
 
-// Get code before the cursor
-const prefix = document.getText(
-    new vscode.Range(
-        new vscode.Position(startPoint, 0),
-        position
-    )
-);
+    return completion.trim();
+}
 
-// Get code after the cursor
-const suffix = document.getText(
-    new vscode.Range(
-        position,
-        document.lineAt(endPoint).range.end
-    )
-);
 
-console.log('Prefix:', prefix);
-console.log('Suffix:', suffix);
+// ─────────────────────────────────────────────
+// Context
+// ─────────────────────────────────────────────
 
-const prompt = `
+function getContext(
+    document: vscode.TextDocument,
+    position: vscode.Position
+) {
+
+    const currentLine = position.line;
+
+    const startLine = Math.max(
+        0,
+        currentLine - CONTEXT_LINES_BEFORE
+    );
+
+    const endLine = Math.min(
+        document.lineCount - 1,
+        currentLine + CONTEXT_LINES_AFTER
+    );
+
+    const prefix = document.getText(
+        new vscode.Range(
+            new vscode.Position(startLine, 0),
+            position
+        )
+    );
+
+    const suffix = document.getText(
+        new vscode.Range(
+            position,
+            document.lineAt(endLine).range.end
+        )
+    );
+
+    return {
+        prefix,
+        suffix
+    };
+}
+
+
+// ─────────────────────────────────────────────
+// Prompt
+// ─────────────────────────────────────────────
+
+function buildPrompt(
+    prefix: string,
+    suffix: string
+): string {
+
+    return `
 You are an inline code completion engine.
 
 Your response will be inserted DIRECTLY at the cursor.
 
-IMPORTANT:
 The PREFIX is code that already exists before the cursor.
 The SUFFIX is code that already exists after the cursor.
 
-Generate ONLY the missing code that belongs between the PREFIX and SUFFIX.
+Generate ONLY the missing code that belongs between them.
 
 RULES:
 - Output ONLY code.
@@ -131,7 +162,7 @@ RULES:
 - No code fences.
 - Do not repeat the PREFIX.
 - Do not repeat the SUFFIX.
-- Continue incomplete identifiers, function calls, strings, expressions, or statements.
+- Continue the existing code naturally.
 - Keep the completion short.
 - Make the completion syntactically correct.
 
@@ -143,73 +174,220 @@ ${prefix}
 SUFFIX:
 ${suffix}
 
-OUTPUT ONLY THE CODE THAT SHOULD BE INSERTED AT <CURSOR>:
-`;
+OUTPUT ONLY THE MISSING CODE:
+`.trim();
+}
+
+
+// ─────────────────────────────────────────────
+// Ollama
+// ─────────────────────────────────────────────
+
+async function generateCompletion(
+    prompt: string,
+    model: string,
+    signal: AbortSignal
+): Promise<string> {
+
+    const response = await fetch(
+        OLLAMA_URL,
+        {
+            method: 'POST',
+
+            headers: {
+                'Content-Type': 'application/json'
+            },
+
+            body: JSON.stringify({
+                model,
+                prompt,
+                stream: false,
+
+                options: {
+                    temperature: 0,
+                    num_predict: MAX_TOKENS
+                }
+            }),
+
+            signal
+        }
+    );
+
+    if (!response.ok) {
+
+        throw new Error(
+            `Ollama returned HTTP ${response.status}`
+        );
+    }
+
+    const data = await response.json() as {
+        response?: string;
+    };
+
+    return data.response ?? '';
+}
+
+
+// ─────────────────────────────────────────────
+// Debounce
+// ─────────────────────────────────────────────
+
+function waitForTypingToStop(): Promise<void> {
+
+    return new Promise(resolve => {
+
+        if (debounceTimer) {
+            clearTimeout(debounceTimer);
+        }
+
+        debounceTimer = setTimeout(
+            resolve,
+            DEBOUNCE_MS
+        );
+    });
+}
+
+
+// ─────────────────────────────────────────────
+// Extension
+// ─────────────────────────────────────────────
+
+export function activate(
+    context: vscode.ExtensionContext
+) {
+
+    console.log(
+        'Local AI Code Completion activated!'
+    );
+
+    const provider: vscode.InlineCompletionItemProvider = {
+
+        async provideInlineCompletionItems(
+            document,
+            position,
+            _context,
+            token
+        ) {
+
+            // Cancel previous request
+            currentController?.abort();
+
+            // Wait until user stops typing
+            await waitForTypingToStop();
+
+            // Create controller for this request
+            currentController =
+                new AbortController();
+
+            // Connect VS Code cancellation
+            const cancellationDisposable =
+                token.onCancellationRequested(() => {
+                    currentController?.abort();
+                });
 
             try {
 
-                const response = await fetch(OLLAMA_URL, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify({
-                        model: model,
-                        prompt: prompt,
-                        stream: false,
-                        options: {
-                            temperature: 0,
-                            num_predict: 20
-                        }
-                    }),
-                    signal: currentController.signal
-                });
-
-                if (!response.ok) {
-                    console.error(
-                        'Ollama error:',
-                        response.status
+                // Get current model from VS Code settings
+                const config =
+                    vscode.workspace.getConfiguration(
+                        'localAI'
                     );
-                    return { items: [] };
-                }
 
-                const data = await response.json() as { response: string };
+                const model =
+                    config.get<string>('model')
+                    || DEFAULT_MODEL;
 
-let completion = data.response;
 
-                console.log('Model response:', completion);
+                // Get editor context
+                const {
+                    prefix,
+                    suffix
+                } = getContext(
+                    document,
+                    position
+                );
 
-                // Remove markdown fences
-                completion = completion
-                    .replace(/^```[a-zA-Z]*\n?/, '')
-                    .replace(/```$/, '')
-                    .trim();
+
+                // Build prompt
+                const prompt =
+                    buildPrompt(
+                        prefix,
+                        suffix
+                    );
+
+
+                console.log(
+                    'Generating completion with:',
+                    model
+                );
+
+
+                // Ask Ollama
+                const rawCompletion =
+                    await generateCompletion(
+                        prompt,
+                        model,
+                        currentController.signal
+                    );
+
+
+                console.log(
+                    'Model response:',
+                    rawCompletion
+                );
+
+
+                // Clean response
+                const completion =
+                    cleanCompletion(
+                        rawCompletion,
+                        prefix,
+                        suffix
+                    );
+
 
                 if (!completion) {
                     return { items: [] };
                 }
-                completion = removePrefixOverlap(prefix, completion);
-                completion= removeSuffixOverlap(suffix,completion);
+
+
+                // Return ghost text
                 return {
                     items: [
                         new vscode.InlineCompletionItem(
                             completion,
-                            new vscode.Range(position, position)
+                            new vscode.Range(
+                                position,
+                                position
+                            )
                         )
                     ]
                 };
 
             } catch (error) {
 
+                // Ignore cancellations
+                if (
+                    error instanceof Error &&
+                    error.name === 'AbortError'
+                ) {
+                    return { items: [] };
+                }
+
                 console.error(
-                    'Failed to connect to Ollama:',
+                    'Failed to generate completion:',
                     error
                 );
 
                 return { items: [] };
+
+            } finally {
+
+                cancellationDisposable.dispose();
             }
         }
     };
+
 
     const disposable =
         vscode.languages.registerInlineCompletionItemProvider(
@@ -217,7 +395,18 @@ let completion = data.response;
             provider
         );
 
-    context.subscriptions.push(disposable);
+
+    context.subscriptions.push(
+        disposable
+    );
 }
 
-export function deactivate() {}
+
+export function deactivate() {
+
+    currentController?.abort();
+
+    if (debounceTimer) {
+        clearTimeout(debounceTimer);
+    }
+}
